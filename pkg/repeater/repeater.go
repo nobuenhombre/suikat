@@ -1,5 +1,41 @@
-// Package repeater provides functions
-// allows you to call an external function repeatedly with a limit on the result or number of attempts
+// Package repeater повторяет вызов внешней функции до того, как условие,
+// проверяемое другой функцией, окажется выполненным, либо до исчерпания лимита
+// попыток.
+//
+// Пакет заведён для работы с внешними API, где действие выполняется не сразу:
+// на той стороне оно ещё не закончилось, и запрос приходится повторить. В прежнем
+// комментарии этого пакета таким примером назван банк «Точка». Повторы идут
+// с паузой, а их число ограничено, чтобы ожидание не стало бесконечным.
+//
+// Работа строится на трёх типах: Worker — повторяемая функция, Checker — проверка
+// её результата, Config — лимит попыток и пауза между ними. Запускает их метод
+// Worker.Run, он же отдаёт данные успешной попытки либо ошибку.
+//
+// Пример сборки воркера и чекера:
+//
+//	worker := func(data any) WorkerResult {
+//		in := data.(YourType)
+//
+//		// Здесь выполняется вызов внешнего сервиса и получаются данные out и ошибка err.
+//
+//		return WorkerResult{
+//			OutData: out,
+//			Err:     err,
+//		}
+//	}
+//
+//	checker := func(wr WorkerResult) (bool, error) {
+//		// Здесь проверяется, готов ли результат.
+//
+//		return canReturn, err
+//	}
+//
+//	config := Config{
+//		LimitCount: 5,
+//		Timeout:    time.Second,
+//	}
+//
+//	outData, err := worker.Run(inData, checker, config)
 package repeater
 
 import (
@@ -8,63 +44,81 @@ import (
 	"github.com/nobuenhombre/suikat/pkg/ge"
 )
 
-// При взаимодействии с некоторыми внешними апи - например банк Точка
-// возникает потребность повторить запрос, потому что на том конце
-// еще не закончилось действие
-// репитер повторяет вызов воркера до тех пор пока
-// не удовлетворится условие чекера или когда будет достигнут лимит повторов
-// повторы происходят с некоторым таймаутом между ними
+// WorkerResult — то, что вернула одна попытка: данные в поле OutData и ошибка
+// в поле Err.
 //
-// Example
-// =======
-//func CreateSomeWorker() repeater.Worker {
-//	return func(data interface{}) repeater.WorkerResult {
-//		in := data.(YourType)
-//
-//		// Here Some Action
-//
-//		result := repeater.WorkerResult{
-//			OutData: out,
-//			Err: err,
-//		}
-//
-//		return result
-//	}
-//}
-//
-//func CreateSomeChecker() repeater.Checker {
-//	return func(wr WorkerResult) (bool, error) {
-//		// Here Some Action with wr
-//
-//		return result, err
-//	}
-//}
-
+// Поле OutData Worker.Run отдаёт вызывающему, если чекер признал попытку
+// успешной. Поле Err читает только чекер, сам Worker.Run на него не смотрит,
+// поэтому чекер, вернувший true без проверки Err, отправит вызывающему данные
+// и потеряет ошибку воркера.
 type WorkerResult struct {
-	OutData interface{}
+	OutData any
 	Err     error
 }
 
-// Выполняемая функция
-type Worker func(data interface{}) WorkerResult
+// Worker — повторяемая функция. Входные данные она получает те же, что были
+// переданы в Worker.Run: каждый повтор идёт с исходным значением, а не с
+// результатом предыдущей попытки. Результат возвращается как WorkerResult.
+type Worker func(data any) WorkerResult
 
-// Проверка условия завершения
+// Checker — проверка результата одной попытки. Первое возвращаемое значение
+// true означает, что условие выполнено и Worker.Run отдаёт данные вызывающему,
+// false означает, что нужен ещё один повтор. Возвращённая ошибка прекращает
+// повторы сразу: Worker.Run отдаёт её вызывающему, обернув через ge.Pin.
 type Checker func(wr WorkerResult) (bool, error)
 
+// Config — настройки повторов: сколько попыток разрешено и какая пауза между
+// ними. В Worker.Run структура передаётся по значению, поэтому переменная
+// вызывающего не меняется, а счётчик попыток живёт только внутри цепочки
+// повторов.
 type Config struct {
-	count      int64
+	// count — счётчик уже сделанных попыток. У нулевого значения структуры он
+	// равен нулю, а Worker.Run увеличивает его в начале каждого вызова, поэтому
+	// счётчик учитывает и текущую попытку.
+	count int64
+
+	// LimitCount — предельное число попыток. Когда счётчик доходит до этого
+	// значения, а чекер всё ещё возвращает false, Worker.Run завершается ошибкой
+	// ge.LimitCountExhaustedError. Ноль не означает «не пытаться»: первая попытка
+	// выполняется всегда, и ошибка возвращается уже после неё.
 	LimitCount int64
-	Timeout    time.Duration
+
+	// Timeout — пауза перед следующим повтором. Worker.Run делает её вызовом
+	// time.Sleep после попытки, которая не исчерпала лимит, поэтому после
+	// последней попытки паузы нет.
+	Timeout time.Duration
 }
 
-func (worker Worker) Run(inData interface{}, checker Checker, config Config) (interface{}, error) {
+// Run выполняет воркер и, если чекер потребует повтора, вызывает его снова
+// с теми же входными данными. Реализован метод рекурсией: каждый повтор — это
+// новый вызов Run, поэтому глубина вложенности равна числу сделанных попыток.
+//
+// Порядок одной попытки такой. Сначала увеличивается счётчик попыток в config,
+// затем вызывается worker с переданными входными данными, и результат попытки
+// уходит в checker. Ошибку от checker метод немедленно возвращает вызывающему,
+// обернув её через ge.Pin.
+// Если checker вернул true, Run возвращает OutData этой попытки как результат.
+// Если checker вернул false, Run смотрит на счётчик: при
+// config.count >= config.LimitCount повторов больше не будет и вызывающему уходит
+// ошибка ge.Pin(&ge.LimitCountExhaustedError{}), а иначе Run спит config.Timeout
+// и повторяет вызов с увеличенным счётчиком.
+//
+// Отсюда две особенности. Воркер вызывается не меньше одного раза и не больше
+// LimitCount раз. Ожидание нельзя прервать снаружи: метод не принимает
+// context.Context, а пауза между попытками сделана через time.Sleep.
+//
+// Возвращается OutData той попытки, которую чекер признал успешной, либо nil
+// и ошибка, обёрнутая ge.Pin: так возвращается и ошибка чекера, и исчерпание
+// лимита. Поле Err самого WorkerResult метод не читает, поэтому судьба ошибки
+// воркера целиком зависит от чекера.
+func (worker Worker) Run(inData any, checker Checker, config Config) (any, error) {
 	config.count++
 
 	wr := worker(inData)
 
 	canReturn, err := checker(wr)
 	if err != nil {
-		return nil, err
+		return nil, ge.Pin(err)
 	}
 
 	if canReturn {
